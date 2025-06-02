@@ -4,14 +4,14 @@
 
 #include "ProcessMonitor.h"
 
-#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
+#include <cmath>
 #include <set>
 #include <sstream>
-#include <string>
+#include <cstdlib>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
@@ -19,14 +19,32 @@ using namespace std::chrono_literals;
 ProcessMonitor::ProcessMonitor() {}
 
 bool ProcessMonitor::parseStatLine(const std::string &line, ProcInfo &info) {
-    std::istringstream iss(line);
-    std::string tmp;
-    int field = 1;
-
-    while (field++ < 14 && iss >> tmp);
-    if (!(iss >> info.utime >> info.stime))
+    const auto open = line.find('(');
+    const auto close = line.rfind(')');
+    if (open == std::string::npos || close == std::string::npos || close <= open) {
         return false;
+    }
 
+    std::istringstream fields(line.substr(close + 1));
+    std::string ignored;
+    for (int field = 3; field < 14; ++field) {
+        if (!(fields >> ignored)) {
+            return false;
+        }
+    }
+    if (!(fields >> info.utime >> info.stime)) {
+        return false;
+    }
+    for (int field = 16; field < 22; ++field) {
+        if (!(fields >> ignored)) {
+            return false;
+        }
+    }
+    if (!(fields >> info.start_ticks)) {
+        return false;
+    }
+
+    info.name = line.substr(open + 1, close - open - 1);
     return true;
 }
 
@@ -79,23 +97,24 @@ bool ProcessMonitor::getProcInfo(pid_t pid, ProcInfo &info) {
 std::vector<pid_t> ProcessMonitor::findPidsByName(const std::string &name) {
     std::vector<pid_t> pids;
 
-    for (const auto &entry : std::filesystem::directory_iterator("/proc")) {
-        if (!entry.is_directory())
+    std::error_code error;
+    std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it("/proc", error); !error && it != end; it.increment(error)) {
+        const std::string filename = it->path().filename();
+        pid_t pid = 0;
+        const char *last = filename.data() + filename.size();
+        const auto result = std::from_chars(filename.data(), last, pid);
+        if (result.ec != std::errc{} || result.ptr != last || pid <= 0) {
             continue;
+        }
 
-        const std::string filename = entry.path().filename();
-        if (!std::all_of(filename.begin(), filename.end(), ::isdigit))
-            continue;
-
-        pid_t pid = std::stoi(filename);
-        std::ifstream cmdline("/proc/" + filename + "/comm");
-        if (!cmdline.is_open())
-            continue;
-
-        std::string proc_name;
-        std::getline(cmdline, proc_name);
-        if (proc_name == name) {
-            pids.push_back(pid);
+        std::ifstream comm(it->path() / "comm");
+        std::string proc_name((std::istreambuf_iterator<char>(comm)), std::istreambuf_iterator<char>());
+        if (!proc_name.empty() && proc_name.back() == '\n') {
+            proc_name.pop_back();
+            if (proc_name == name) {
+                pids.push_back(pid);
+            }
         }
     }
 
