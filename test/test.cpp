@@ -3,8 +3,37 @@
 //
 
 #include "../ProcessMonitor.h"
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
+#include <algorithm>
+#include <chrono>
+#include <fstream>
+#include <functional>
 #include <iostream>
+#include <unistd.h>
+
+using namespace std::chrono_literals;
+
+bool waitUntil(const std::function<bool()> &predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(25ms);
+    }
+    return true;
+}
+
+std::string ownProcessName() {
+    std::ifstream comm("/proc/self/comm");
+    std::string name;
+    std::getline(comm, name);
+    assert(!name.empty());
+    return name;
+}
 
 void test_parseStatLine() {
     ProcessMonitor monitor;
@@ -30,8 +59,9 @@ void test_getProcInfo() {
     ProcessMonitor monitor;
     ProcInfo info;
 
-    bool result = monitor.getProcInfo(9999999, info);
-    assert(!result);
+    assert(!monitor.getProcInfo(-1, info));
+    assert(monitor.getProcInfo(getpid(), info));
+    assert(info.name == ownProcessName());
 
     std::cout << "test_getProcInfo passed\n";
 }
@@ -58,57 +88,41 @@ void test_getProcInfoFromStrings() {
 }
 
 void test_findPidsByName() {
-    auto pids = ProcessMonitor().findPidsByName("bash");
-    assert(!pids.empty());
+    auto pids = ProcessMonitor().findPidsByName(ownProcessName());
+    assert(std::find(pids.begin(), pids.end(), getpid()) != pids.end());
     std::cout << "test_findPidsByName passed\n";
 }
 
 void test_monitorKnownProcess() {
-    std::string name = "bash";
+    const auto name = ownProcessName();
     ProcessMonitor monitor;
-
     monitor.start({name});
-    std::this_thread::sleep_for(std::chrono::seconds(3));
-
-    bool found = false;
-    for (const auto &[key, info] : monitor.getProcDataForTest()) {
-        if (key.first == name && info.alive) {
-            found = true;
-            break;
-        }
-    }
-
+    assert(waitUntil([&] {
+        const auto data = monitor.getProcDataForTest();
+        const auto it = data.find({name, getpid()});
+        return it != data.end() && it->second.alive;
+    }));
     monitor.stop();
-    assert(found);
     std::cout << "test_monitorKnownProcess passed\n";
 }
 
 void test_nonexistentProcessIsMissing() {
     ProcessMonitor monitor;
-
-    std::set<std::string> names = {"definitelynotexist"};
-    monitor.start(names);
-
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-
-    auto missing = monitor.getMissingProcesses();
-    assert(missing.find("definitelynotexist") != missing.end());
-
+    const std::string missing_name = "no.proc.7fb23";
+    monitor.start({missing_name});
+    assert(waitUntil([&] { return monitor.getMissingProcesses().count(missing_name) != 0; }));
     monitor.stop();
+    monitor.start({});
+    assert(monitor.getMissingProcesses().empty());
+    assert(monitor.getProcDataForTest().empty());
     std::cout << "test_nonexistentProcessIsMissing passed\n";
 }
 
 void test_startWithEmptyProcessList() {
     ProcessMonitor monitor;
-
-    std::set<std::string> empty;
-    monitor.start(empty);
-
-    std::this_thread::sleep_for(std::chrono::seconds(1));
-
+    monitor.start({});
     assert(monitor.getMissingProcesses().empty());
     assert(monitor.getProcDataForTest().empty());
-
     monitor.stop();
     std::cout << "test_startWithEmptyProcessList passed\n";
 }
@@ -116,6 +130,7 @@ void test_startWithEmptyProcessList() {
 void test_all() {
     test_parseStatLine();
     test_parseVmRss();
+    test_getProcInfo();
     test_nonexistentProcessIsMissing();
     test_startWithEmptyProcessList();
     test_getProcInfoFromStrings();
