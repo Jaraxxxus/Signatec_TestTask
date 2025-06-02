@@ -11,12 +11,13 @@
 #include <cmath>
 #include <set>
 #include <sstream>
-#include <cstdlib>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
 
-ProcessMonitor::ProcessMonitor() {}
+ProcessMonitor::~ProcessMonitor() {
+    stop();
+}
 
 bool ProcessMonitor::parseStatLine(const std::string &line, ProcInfo &info) {
     const auto open = line.find('(');
@@ -121,113 +122,136 @@ std::vector<pid_t> ProcessMonitor::findPidsByName(const std::string &name) {
     return pids;
 }
 
-void ProcessMonitor::monitorSingleProcess(const std::string &proc_name,
-                                          pid_t pid) {
-    static int clk_tck = sysconf(_SC_CLK_TCK);
-    ProcInfo prev_info;
-    bool first_sample = true;
+void ProcessMonitor::monitorSingleProcess(const std::string &name, pid_t pid) {
+    static const long ticks_per_second = sysconf(_SC_CLK_TCK);
+    const ProcKey key(name, pid);
+    ProcInfo previous;
+    std::chrono::steady_clock::time_point previous_time;
+    bool sampled = false;
 
     while (running.load()) {
         ProcInfo info;
-        if (!getProcInfo(pid, info)) {
-            std::lock_guard<std::mutex> lock(data_mutex);
-            ProcKey key(proc_name, pid);
-            auto it = proc_data.find(key);
-            if (it == proc_data.end() || it->second.alive) {
-                info.alive = false;
-                proc_data[key] = info;
-                updated.store(true);
-                cv.notify_one();
-            }
-            std::this_thread::sleep_for(1s);
-            continue;
+        if (!getProcInfo(pid, info) || info.name != name ||
+            (sampled && info.start_ticks != previous.start_ticks)) {
+            break;
         }
 
-        if (!first_sample) {
-            double delta = static_cast<double>(info.utime + info.stime -
-                                               prev_info.utime - prev_info.stime) /
-                           clk_tck;
-            info.cpu_percent = delta * 100.0;
+        const auto now = std::chrono::steady_clock::now();
+        if (sampled && ticks_per_second > 0 &&
+            info.utime >= previous.utime && info.stime >= previous.stime) {
+            const double elapsed = std::chrono::duration<double>(now - previous_time).count();
+            const double ticks = static_cast<double>(info.utime - previous.utime)
+                               + static_cast<double>(info.stime - previous.stime);
+            info.cpu_percent = 100.0 * ticks / (ticks_per_second * elapsed);
         }
-
-        prev_info = info;
-        ProcKey key(proc_name, pid);
-        bool notify = false;
+        previous = info;
+        previous_time = now;
 
         {
             std::lock_guard<std::mutex> lock(data_mutex);
-            auto it = proc_data.find(key);
-            if (it != proc_data.end() && !first_sample) {
-                double d_cpu = std::abs(info.cpu_percent - it->second.cpu_percent);
-                long d_rss = std::labs(info.rss_kb - it->second.rss_kb);
-                if (d_cpu > 5.0 || d_rss > 5120) {
-                    info.alive = true;
-                    proc_data[key] = info;
-                    notify = true;
-                }
-            } else if (it == proc_data.end()) {
-                info.alive = true;
+            const auto displayed = proc_data.find(key);
+            if (!sampled || displayed == proc_data.end() ||
+                std::abs(info.cpu_percent - displayed->second.cpu_percent) > 5.0 ||
+                std::abs(info.rss_kb - displayed->second.rss_kb) > 5120) {
                 proc_data[key] = info;
-                notify = true;
+                updated = true;
+                cv.notify_one();
             }
-
-            if (notify)
-                updated.store(true);
         }
-
-        if (notify)
-            cv.notify_one();
-
-        first_sample = false;
+        sampled = true;
         std::this_thread::sleep_for(1s);
+    }
+
+    if (sampled && running.load()) {
+        std::lock_guard<std::mutex> lock(data_mutex);
+        const auto displayed = proc_data.find(key);
+        if (displayed != proc_data.end()) {
+            displayed->second.alive = false;
+            updated = true;
+            cv.notify_one();
+        }
     }
 }
 
-void ProcessMonitor::processWatcher(const std::string &proc_name) {
-    while (running.load()) {
-        auto current_pids = findPidsByName(proc_name);
+void ProcessMonitor::processWatcher(const std::string &name) {
+    struct Worker {
+        std::atomic<bool> done{false};
+        std::thread thread;
+    };
 
-        {
-            std::lock_guard<std::mutex> lock(threads_mutex);
-            for (pid_t pid : current_pids) {
-                ProcKey key(proc_name, pid);
-                if (monitor_threads.find(key) == monitor_threads.end()) {
-                    monitor_threads[key] = std::thread(
-                            &ProcessMonitor::monitorSingleProcess, this, proc_name, pid);
-                }
+    std::map<pid_t, Worker> workers;
+    while (running.load()) {
+        for (auto it = workers.begin(); it != workers.end();) {
+            if (it->second.done.load()) {
+                it->second.thread.join();
+                it = workers.erase(it);
+            } else {
+                ++it;
             }
         }
 
+        const auto pids = findPidsByName(name);
         {
             std::lock_guard<std::mutex> lock(data_mutex);
-            if (current_pids.empty()) {
-                missing_processes.insert(proc_name);
-            } else {
-                missing_processes.erase(proc_name);
-                process_missing_displayed[proc_name] = false;
+            const bool changed = pids.empty() ? missing_processes.insert(name).second
+                                              : missing_processes.erase(name) != 0;
+            if (changed) {
+                updated = true;
+                cv.notify_one();
             }
         }
 
+        for (pid_t pid : pids) {
+            auto [entry, inserted] = workers.try_emplace(pid);
+            if (inserted) {
+                entry->second.thread = std::thread([this, &name, pid, &worker = entry->second] {
+                    monitorSingleProcess(name, pid);
+                    worker.done.store(true);
+                });
+            }
+        }
         std::this_thread::sleep_for(1s);
+    }
+
+    for (auto &[pid, worker] : workers) {
+        worker.thread.join();
     }
 }
 
 void ProcessMonitor::start(const std::set<std::string> &process_names) {
-    running.store(true);
+    if (running.exchange(true)) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(data_mutex);
+        proc_data.clear();
+        missing_processes.clear();
+        updated = false;
+    }
     for (const auto &name : process_names) {
-        std::thread watcher(&ProcessMonitor::processWatcher, this, name);
-        watcher.detach();
+        watchers.emplace_back(&ProcessMonitor::processWatcher, this, name);
     }
 }
 
 void ProcessMonitor::stop() {
-    running.store(false);
+    {
+        std::lock_guard<std::mutex> lock(data_mutex);
+        running.store(false);
+    }
     cv.notify_all();
 
-    std::lock_guard<std::mutex> lock(threads_mutex);
-    for (auto &[_, thread] : monitor_threads) {
-        if (thread.joinable()) {
-            thread.join();
-        }
+    for (auto &watcher : watchers) {
+        watcher.join();
     }
+    watchers.clear();
+}
+
+std::map<ProcKey, ProcInfo> ProcessMonitor::getProcDataForTest() const {
+    std::lock_guard<std::mutex> lock(data_mutex);
+    return proc_data;
+}
+
+std::set<std::string> ProcessMonitor::getMissingProcesses() const {
+    std::lock_guard<std::mutex> lock(data_mutex);
+    return missing_processes;
 }

@@ -1,19 +1,17 @@
-//
-// Created by sazonov99 on 5/26/25.
-//
+#ifndef UI_MANAGER_H
+#define UI_MANAGER_H
 
-#ifndef UNTITLED4_UIMANAGER_H
-#define UNTITLED4_UIMANAGER_H
+#include <atomic>
 
 class ProcessMonitor;
 
 class UIManager {
 public:
-    UIManager(ProcessMonitor &monitor);
-    void run();
+    explicit UIManager(ProcessMonitor &monitor);
+    void run(const std::atomic<bool> &interrupted);
 
 private:
     ProcessMonitor &monitor;
 };
 
-#endif // UNTITLED4_UIMANAGER_H
+#endif
