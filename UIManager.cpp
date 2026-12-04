@@ -1,73 +1,57 @@
-#include "ProcessMonitor.h"
 #include "UIManager.h"
+#include "ProcessMonitor.h"
+
+#include <chrono>
 #include <iomanip>
 #include <iostream>
-#include <mutex>
-#include <set>
-#include <string>
-#include <vector>
+#include <unistd.h>
 
 UIManager::UIManager(ProcessMonitor &monitor) : monitor(monitor) {}
 
-void UIManager::run() {
-    while (monitor.running.load()) {
-        std::unique_lock<std::mutex> lock(monitor.data_mutex);
-        monitor.cv.wait(lock, [&] {
-            return monitor.updated.load() || !monitor.running.load();
-        });
+void UIManager::run(const std::atomic<bool> &interrupted) {
+    using namespace std::chrono_literals;
 
-        if (!monitor.running.load()) {
-            break;
+    while (!interrupted.load()) {
+        std::map<ProcKey, ProcInfo> snapshot;
+        std::set<std::string> missing;
+        {
+            std::unique_lock<std::mutex> lock(monitor.data_mutex);
+            monitor.cv.wait_for(lock, 100ms, [&] {
+                return monitor.updated || !monitor.running.load() || interrupted.load();
+            });
+            if (!monitor.running.load() || interrupted.load()) {
+                break;
+            }
+            if (!monitor.updated) {
+                continue;
+            }
+            monitor.updated = false;
+            snapshot = monitor.proc_data;
+            missing = monitor.missing_processes;
+            for (const auto &[key, info] : snapshot) {
+                if (!info.alive) {
+                    monitor.proc_data.erase(key);
+                }
+            }
         }
 
-        if (!monitor.updated.exchange(false)) {
-            continue;
+        if (isatty(STDOUT_FILENO)) {
+            std::cout << "\033[2J\033[H";
         }
-
-        std::cout << "\033[2J\033[H";
-
-        if (monitor.proc_data.empty()) {
-            std::cout << "Нет отслеживаемых процессов.\n";
-        }
-
-        std::set<std::string> alive_names;
-        std::set<ProcKey> to_remove;
-
-        for (const auto &[key, info] : monitor.proc_data) {
+        for (const auto &[key, info] : snapshot) {
             const auto &[name, pid] = key;
-
+            std::cout << "[PID " << pid << "] " << name;
             if (!info.alive) {
-                bool other_alive = false;
-                for (const auto &[other_key, other_info] : monitor.proc_data) {
-                    if (other_key.first == name && other_key != key && other_info.alive) {
-                        other_alive = true;
-                        break;
-                    }
-                }
-
-                if (other_alive) {
-                    to_remove.insert(key);
-                } else {
-                    std::cout << "[PID " << pid << "] " << name << " завершён\n";
-                }
+                std::cout << " завершён\n";
             } else {
-                alive_names.insert(name);
-                std::cout << "[PID " << pid << "] " << name << " CPU: " << std::fixed
-                          << std::setprecision(2) << info.cpu_percent << "%"
-                          << " RSS: " << (info.rss_kb / 1024) << " MB\n";
+                missing.erase(name);
+                std::cout << " CPU: " << std::fixed << std::setprecision(2) << info.cpu_percent
+                          << "% RSS: " << static_cast<double>(info.rss_kb) / 1024.0 << " MiB\n";
             }
         }
-
-        for (const auto &key : to_remove) {
-            monitor.proc_data.erase(key);
+        for (const auto &name : missing) {
+            std::cout << "Процесс с именем \"" << name << "\" не найден.\n";
         }
-
-        for (const auto &name : monitor.missing_processes) {
-            if (alive_names.count(name) == 0 &&
-                !monitor.process_missing_displayed[name]) {
-                std::cout << "Процесс с именем \"" << name << "\" не найден.\n";
-                monitor.process_missing_displayed[name] = true;
-            }
-        }
+        std::cout << std::flush;
     }
 }

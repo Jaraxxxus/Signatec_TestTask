@@ -1,15 +1,20 @@
 #include "ProcessMonitor.h"
 #include "UIManager.h"
+
+#include <atomic>
 #include <csignal>
-#include <fstream>
 #include <iostream>
 #include <set>
-#include <sstream>
 #include <string>
 
-ProcessMonitor global_monitor;
+namespace {
+std::atomic<bool> interrupted{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
-void handle_signal(int) { global_monitor.stop(); }
+void handle_signal(int) {
+    interrupted.store(true);
+}
+}
 
 int main(int argc, char *argv[]) {
     if (argc < 2) {
@@ -17,12 +22,14 @@ int main(int argc, char *argv[]) {
         return 1;
     }
     std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
+
     std::set<std::string> process_names;
     for (int i = 1; i < argc; ++i) {
         process_names.insert(argv[i]);
     }
-    global_monitor.start(process_names);
-    UIManager ui(global_monitor);
-    ui.run();
-    return 0;
+
+    ProcessMonitor monitor;
+    monitor.start(process_names);
+    UIManager(monitor).run(interrupted);
 }
