@@ -9,7 +9,7 @@
 void test_parseStatLine() {
     ProcessMonitor monitor;
     ProcInfo info;
-    std::string line = "1234 (name) S 1 2 3 4 5 6 7 8 9 1 99 42";
+    std::string line = "1234 (name with ) spaces) S 1 2 3 4 5 6 7 8 9 1 99 42 0 0 0 0 0 0 123";
 
     bool ok = monitor.parseStatLine(line, info);
     assert(ok);
@@ -19,6 +19,9 @@ void test_parseStatLine() {
 
     assert(info.utime == 99);
     assert(info.stime == 42);
+    assert(info.start_ticks == 123);
+    assert(info.name == "name with ) spaces");
+    assert(!monitor.parseStatLine("1234 (incomplete) S 1 2", info));
 
     std::cout << "test_parseStatLine passed\n";
 }
@@ -43,7 +46,7 @@ void test_parseVmRss() {
 }
 
 void test_getProcInfoFromStrings() {
-    std::string stat_line = "1234 (myproc) S 1 2 3 4 5 6 7 8 9 10 11 12";
+    std::string stat_line = "1234 (myproc) S 1 2 3 4 5 6 7 8 9 10 11 12 0 0 0 0 0 0 123";
     std::vector<std::string> status_lines = {"Name:\tmyproc", "VmRSS:\t3000 kB"};
     ProcInfo info;
     assert(
